@@ -15,6 +15,8 @@ codex-auth alias set <query> work
 codex-auth alias set <query> personal
 ```
 
+If npm installs the CLI but your shell can’t find it, add `$(npm prefix -g)/bin` to `PATH`.
+
 ## Installation
 
 ```bash
@@ -28,7 +30,7 @@ pi -e npm:@zle13/pi-codex-auth   # try for one session
 - **Live quota & credit tracking:** displays remaining 5-hour and weekly rate limits, reset countdowns, and credit balances—refreshed at session start and after Codex responses (throttled to 90s; force anytime with `/codex-auth refresh`).
 - **Footer badge & below-editor bar:** shows a compact status badge (`codex #work · 5h 95% · 7d 99%`) in Pi's footer (promoted to Line 1 by `@zle13/pi-footer`) and a subtle quota line below the editor. Toggle settings persist in `~/.pi/agent/codex-auth.json`.
 - **Live file watcher:** detects external `codex-auth` switches from other terminals and updates Pi immediately.
-- **Bi-directional OAuth sync:** writes refreshed tokens back to the active managed account snapshot safely without cross-account leaks, redacting all tokens and private IDs from logs and UI.
+- **Managed OAuth sync:** leaves standalone Pi and Codex logins alone unless the `codex-auth` registry verifies the account. Background imports skip expired tokens and never replace same-account credentials with a token that expires sooner. A deliberate `/codex-auth switch` can still select a managed account whose access token needs refreshing.
 
 ## Commands
 
@@ -40,7 +42,7 @@ pi -e npm:@zle13/pi-codex-auth   # try for one session
 | `/codex-auth list` / `status` | Show all accounts, 5h & weekly quotas, and credit balances |
 | `/codex-auth alias set <query> <alias>` | Set an alias for an account |
 | `/codex-auth alias clear <query>` | Clear an account's alias |
-| `/codex-auth sync` | Manually sync credentials between `~/.codex` and Pi |
+| `/codex-auth sync` | Sync verified managed credentials between `~/.codex` and Pi |
 | `/codex-auth refresh` | Fetch the active account's current quota immediately |
 | `/codex-auth widget on\|off` | Toggle the quota bar below the editor |
 | `/codex-auth footer on\|off` | Toggle the footer status badge |

@@ -559,9 +559,80 @@ describe("codex-auth extension", () => {
 			rmSync(testDir, { recursive: true, force: true });
 		});
 
+		function writeManagedRegistry(activeId: string, ...otherIds: string[]) {
+			const registry: CodexRegistry = {
+				schema_version: 4,
+				active_account_key: `user::${activeId}`,
+				accounts: [activeId, ...otherIds].map((id) => ({
+					account_key: `user::${id}`,
+					chatgpt_account_id: id,
+				})),
+			};
+			writeFileSync(join(codexHome, "accounts", "registry.json"), JSON.stringify(registry));
+		}
+
+		it("leaves both independent logins untouched when Pi resumes without a managed registry", async () => {
+			vi.mocked(mockPi.exec).mockRejectedValueOnce(Object.assign(new Error("codex-auth not found"), { code: "ENOENT" }));
+			const now = Math.floor(Date.now() / 1000);
+			const codexOriginal = JSON.stringify({ tokens: {
+				access_token: createMockJwt(now - 60), refresh_token: "spent", account_id: "test-acc-id",
+			} });
+			const piOriginal = JSON.stringify({ "openai-codex": {
+				type: "oauth", access: createMockJwt(now + 3600), refresh: "fresh", expires: (now + 3600) * 1000,
+				accountId: "test-acc-id",
+			} });
+			const codexPath = join(codexHome, "auth.json");
+			const piPath = join(piHome, "auth.json");
+			writeFileSync(codexPath, codexOriginal);
+			writeFileSync(piPath, piOriginal);
+			const ctx = { model: { provider: "openai-codex" }, ui: { notify: vi.fn(), setStatus: vi.fn(), setWidget: vi.fn() } };
+			try {
+				await registeredListeners.get("session_start")({}, ctx);
+				expect(readFileSync(piPath, "utf8")).toBe(piOriginal);
+				await registeredListeners.get("after_provider_response")({}, ctx);
+				expect(readFileSync(codexPath, "utf8")).toBe(codexOriginal);
+			} finally {
+				await registeredListeners.get("session_shutdown")({});
+			}
+		});
+
+		it.each([-60, 60])("preserves fresher Pi auth when managed Codex expiry is now plus %is", (seconds) => {
+			const now = Math.floor(Date.now() / 1000);
+			writeManagedRegistry("test-acc-id");
+			writeFileSync(join(codexHome, "auth.json"), JSON.stringify({ tokens: {
+				access_token: createMockJwt(now + seconds), refresh_token: "older", account_id: "test-acc-id",
+			} }));
+			const piPath = join(piHome, "auth.json");
+			const piOriginal = JSON.stringify({ "openai-codex": {
+				type: "oauth", access: createMockJwt(now + 3600), refresh: "fresher", expires: (now + 3600) * 1000,
+				accountId: "test-acc-id",
+			} });
+			writeFileSync(piPath, piOriginal);
+			expect(syncCodexToPi().changed).toBe(false);
+			expect(readFileSync(piPath, "utf8")).toBe(piOriginal);
+		});
+
+		it("only imports an expired active credential for a deliberate switch", () => {
+			const now = Math.floor(Date.now() / 1000);
+			writeManagedRegistry("test-acc-id", "previous-id");
+			writeFileSync(join(codexHome, "auth.json"), JSON.stringify({ tokens: {
+				access_token: createMockJwt(now - 60), refresh_token: "target-refresh", account_id: "test-acc-id",
+			} }));
+			const piPath = join(piHome, "auth.json");
+			writeFileSync(piPath, JSON.stringify({ "openai-codex": {
+				type: "oauth", access: createMockJwt(now + 3600), refresh: "other-refresh", expires: (now + 3600) * 1000,
+				accountId: "previous-id",
+			} }));
+			expect(syncCodexToPi().changed).toBe(false);
+			expect(syncCodexToPi("user::previous-id").changed).toBe(false);
+			expect(syncCodexToPi("user::test-acc-id")).toEqual({ changed: true, accountId: "test-acc-id" });
+			expect(JSON.parse(readFileSync(piPath, "utf8"))["openai-codex"].refresh).toBe("target-refresh");
+		});
+
 		it("syncs codex auth to pi using real JWT expiry timestamp", () => {
 			const expSeconds = Math.floor(Date.now() / 1000) + 10 * 86400; // 10 days
 			const jwtAccess = createMockJwt(expSeconds);
+			writeManagedRegistry("test-acc-id");
 
 			const codexAuth: CodexAuthFile = {
 				auth_mode: "chatgpt",
@@ -591,7 +662,8 @@ describe("codex-auth extension", () => {
 		});
 
 		it("syncs pi auth back to codex auth and snapshot files", () => {
-			const accountKey = "user-123::test-acc-id";
+			writeManagedRegistry("test-acc-id");
+			const accountKey = "user::test-acc-id";
 			const fileKey = Buffer.from(accountKey).toString("base64url");
 			const snapshotPath = join(codexHome, "accounts", `${fileKey}.auth.json`);
 
@@ -631,7 +703,27 @@ describe("codex-auth extension", () => {
 			expect(updatedSnap.tokens?.refresh_token).toBe("new-refresh-from-pi");
 		});
 
+		it("does not write older Pi credentials over a newer managed Codex login or snapshot", () => {
+			const now = Math.floor(Date.now() / 1000);
+			writeManagedRegistry("test-acc-id");
+			const codexOriginal = JSON.stringify({ tokens: {
+				access_token: createMockJwt(now + 3600), refresh_token: "newer", account_id: "test-acc-id",
+			} });
+			const codexPath = join(codexHome, "auth.json");
+			const snapshotPath = join(codexHome, "accounts", `${Buffer.from("user::test-acc-id").toString("base64url")}.auth.json`);
+			writeFileSync(codexPath, codexOriginal);
+			writeFileSync(snapshotPath, codexOriginal);
+			writeFileSync(join(piHome, "auth.json"), JSON.stringify({ "openai-codex": {
+				type: "oauth", access: createMockJwt(now + 60), refresh: "older", expires: (now + 60) * 1000,
+				accountId: "test-acc-id",
+			} }));
+			expect(syncPiToCodex().changed).toBe(false);
+			expect(readFileSync(codexPath, "utf8")).toBe(codexOriginal);
+			expect(readFileSync(snapshotPath, "utf8")).toBe(codexOriginal);
+		});
+
 		it("does not overwrite ~/.codex/auth.json when active Codex account belongs to another user", () => {
+			writeManagedRegistry("active-account-id", "other-account-id");
 			const activeCodexAuth: CodexAuthFile = {
 				auth_mode: "chatgpt",
 				tokens: {

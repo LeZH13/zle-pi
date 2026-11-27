@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getCodexAuthJsonPath, getCodexHome, getPiAuthJsonPath, loadCodexAuth, loadRegistry } from "./registry.js";
-import type { CodexAuthFile, PiAuthStore, PiOAuthCredential } from "./types.js";
+import type { CodexAccount, CodexAuthFile, PiAuthStore, PiOAuthCredential } from "./types.js";
 
 let lastInternalCodexWriteTime = 0;
 
@@ -59,11 +59,18 @@ export function extractJwtExpiry(token: string): number | null {
 	return null;
 }
 
-/**
- * Synchronize credentials from ~/.codex/auth.json into ~/.pi/agent/auth.json
- * Returns true if Pi's auth was updated or changed.
- */
-export function syncCodexToPi(): { changed: boolean; accountId?: string } {
+function matchesAccount(account: CodexAccount, id: string): boolean {
+	return account.chatgpt_account_id != null
+		? account.chatgpt_account_id === id
+		: typeof account.account_key === "string" && (account.account_key === id || account.account_key.endsWith(`::${id}`));
+}
+
+function getManagedAccounts() {
+	const registry = loadRegistry();
+	return Array.isArray(registry?.accounts) ? registry : null;
+}
+
+export function syncCodexToPi(switchTo?: string): { changed: boolean; accountId?: string } {
 	const codexAuth = loadCodexAuth();
 	if (!codexAuth || !codexAuth.tokens) {
 		return { changed: false };
@@ -74,27 +81,31 @@ export function syncCodexToPi(): { changed: boolean; accountId?: string } {
 		return { changed: false };
 	}
 
-	// Extract the true expiration from the JWT (typically 8-10 days for OpenAI ChatGPT OAuth)
-	// Fallback to 8 days if non-standard or missing exp
-	const realExpiry = extractJwtExpiry(access_token) ?? Date.now() + 8 * 86400 * 1000;
+	const registry = getManagedAccounts();
+	const active = registry?.active_account_key
+		? registry.accounts.find((account) => account.account_key === registry.active_account_key)
+		: undefined;
+	if (!registry || !active || !matchesAccount(active, account_id) || (switchTo !== undefined && active.account_key !== switchTo)) {
+		return { changed: false };
+	}
+
+	const realExpiry = extractJwtExpiry(access_token);
+	if (realExpiry === null) return { changed: false };
 
 	const piAuth = loadPiAuth();
 	const existing = piAuth["openai-codex"] as PiOAuthCredential | undefined;
-
-	// Check if already completely up to date (matching tokens and valid expiry)
-	if (
-		existing &&
-		existing.type === "oauth" &&
-		existing.access === access_token &&
-		existing.refresh === refresh_token &&
-		existing.accountId === account_id &&
-		typeof existing.expires === "number" &&
-		Math.abs(existing.expires - realExpiry) < 60_000
-	) {
-		return { changed: false, accountId: account_id };
+	if (existing?.type === "oauth" && existing.accountId === account_id) {
+		const existingExpiry = extractJwtExpiry(existing.access) ?? existing.expires;
+		if (existingExpiry >= realExpiry) return { changed: false, accountId: account_id };
+	}
+	if (switchTo === undefined) {
+		if (realExpiry <= Date.now()) return { changed: false };
+		if (existing && (existing.type !== "oauth" ||
+			!registry.accounts.some((account) => matchesAccount(account, existing.accountId)))) {
+			return { changed: false };
+		}
 	}
 
-	// Update Pi auth.json with the real expiration timestamp
 	piAuth["openai-codex"] = {
 		type: "oauth",
 		access: access_token,
@@ -119,29 +130,24 @@ export function syncPiToCodex(): { changed: boolean } {
 		return { changed: false };
 	}
 
-	const codexAuth = loadCodexAuth();
-	const registry = loadRegistry();
-	let snapshotUpdated = false;
+	const registry = getManagedAccounts();
+	const matchedAccount = registry?.accounts.find((account) => matchesAccount(account, piCodex.accountId));
+	const expires = extractJwtExpiry(piCodex.access) ?? piCodex.expires;
+	if (!registry || !matchedAccount || !Number.isFinite(expires) || expires <= Date.now()) return { changed: false };
 
-	// 1. Update the account snapshot file under ~/.codex/accounts/
+	const codexAuth = loadCodexAuth();
+	let snapshotUpdated = false;
 	const accountsDir = path.join(getCodexHome(), "accounts");
 	if (fs.existsSync(accountsDir)) {
-		const matchedAccount = registry?.accounts.find(
-			(acc) => acc.chatgpt_account_id === piCodex.accountId || acc.account_key.includes(piCodex.accountId),
-		);
-
 		const candidateFiles = fs.readdirSync(accountsDir).filter((f) => f.endsWith(".auth.json") && !f.includes(".bak"));
 		for (const file of candidateFiles) {
 			const fullPath = path.join(accountsDir, file);
 			try {
 				const snap = JSON.parse(fs.readFileSync(fullPath, "utf8")) as CodexAuthFile;
-				const snapAccountId = snap.tokens?.account_id;
-				const isTarget =
-					snapAccountId === piCodex.accountId ||
-					(matchedAccount && file === `${Buffer.from(matchedAccount.account_key).toString("base64url")}.auth.json`);
-
-				if (isTarget && snap.tokens) {
-					if (snap.tokens.access_token !== piCodex.access || snap.tokens.refresh_token !== piCodex.refresh) {
+				if (snap.tokens?.account_id === piCodex.accountId) {
+					const snapExpires = snap.tokens.access_token ? extractJwtExpiry(snap.tokens.access_token) : null;
+					if ((snapExpires === null || snapExpires < expires) &&
+						(snap.tokens.access_token !== piCodex.access || snap.tokens.refresh_token !== piCodex.refresh)) {
 						snap.tokens.access_token = piCodex.access;
 						snap.tokens.refresh_token = piCodex.refresh;
 						snap.last_refresh = new Date().toISOString();
@@ -157,39 +163,17 @@ export function syncPiToCodex(): { changed: boolean } {
 		}
 	}
 
-	// 2. Only update ~/.codex/auth.json if BOTH registry and current auth.json agree that
-	// this account is active. If registry.json says account B is active while contaminated
-	// auth.json contains account A, Pi must NOT write account A back into auth.json
-	// (which would perpetuate AccountIdMismatch).
-
-	// Fail closed if registry declares an active key but the account cannot be identified
-	if (registry?.active_account_key) {
-		const activeRegistryAccount = registry.accounts.find(
-			(a) => a.account_key === registry.active_account_key,
-		);
-		if (!activeRegistryAccount) {
-			// Cannot verify declared active account -> fail closed
-			return { changed: snapshotUpdated };
-		}
-		const matchesRegistry =
-			activeRegistryAccount.chatgpt_account_id === piCodex.accountId ||
-			activeRegistryAccount.account_key.includes(piCodex.accountId);
-		if (!matchesRegistry) {
-			return { changed: snapshotUpdated };
-		}
-	}
-
-	// Active auth.json must not belong to a different account
-	if (codexAuth?.tokens?.account_id && codexAuth.tokens.account_id !== piCodex.accountId) {
+	const active = registry.active_account_key
+		? registry.accounts.find((account) => account.account_key === registry.active_account_key)
+		: undefined;
+	const tokens = codexAuth?.tokens;
+	if (!active || !matchesAccount(active, piCodex.accountId) || tokens?.account_id !== piCodex.accountId) {
 		return { changed: snapshotUpdated };
 	}
 
-	if (
-		codexAuth?.tokens &&
-		codexAuth.tokens.access_token === piCodex.access &&
-		codexAuth.tokens.refresh_token === piCodex.refresh &&
-		codexAuth.tokens.account_id === piCodex.accountId
-	) {
+	const codexExpires = tokens.access_token ? extractJwtExpiry(tokens.access_token) : null;
+	if ((codexExpires !== null && codexExpires >= expires) ||
+		(tokens.access_token === piCodex.access && tokens.refresh_token === piCodex.refresh)) {
 		return { changed: snapshotUpdated };
 	}
 

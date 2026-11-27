@@ -95,8 +95,10 @@ export default function codexAuthExtension(pi: ExtensionAPI) {
 			return;
 		}
 
-		// Sync newly activated tokens into Pi's auth.json
-		syncCodexToPi();
+		if (!result.account || !syncCodexToPi(result.account.account_key).accountId) {
+			ctx.ui.notify("Codex switched accounts, but Pi could not import the active credentials.", "warning");
+			return;
+		}
 		refreshUI(ctx, config);
 
 		const accountDesc = formatAccountIdentifier(result.account);
