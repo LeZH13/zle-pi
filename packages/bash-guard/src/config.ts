@@ -53,6 +53,13 @@ export interface JevEndpointConfig {
 	apiKey: string;
 	/** Ordered wire model IDs; omitted = jev-latest, then jev-1.13.0. */
 	models?: string[];
+	/**
+	 * Extra request headers, for a gateway that gates the endpoint behind one (a
+	 * beta opt-in, a routing hint). Values follow the `apiKey` rules: literal,
+	 * "$NAME", or "${NAME}"; a value that cannot be resolved drops the endpoint
+	 * instead of sending the placeholder. Header names are case-insensitive.
+	 */
+	headers?: Record<string, string>;
 }
 
 export interface JevConfig {
@@ -92,6 +99,12 @@ export const DEFAULT_CONFIG: BashGuardConfig = {
 	},
 };
 
+/** Header names: no whitespace, no colon, so a config typo cannot inject one. */
+const ENDPOINT_HEADER_NAME = /^[^\s:]+$/;
+
+/** A value that names one environment variable, mirroring the `apiKey` rule. */
+const WHOLE_ENV_REFERENCE = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
+
 const FileSchema = Type.Object({
 	guard: Type.Optional(
 		Type.Object({
@@ -121,6 +134,9 @@ const FileSchema = Type.Object({
 					baseUrl: Type.String({ minLength: 1 }),
 					apiKey: Type.String({ pattern: "^(?:\\$(?:[A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})|[^$!\\s][^$\\s]*)$" }),
 					models: Type.Optional(Type.Array(Type.String({ minLength: 1, pattern: "^\\S+$" }), { minItems: 1 })),
+					headers: Type.Optional(
+						Type.Record(Type.String({ minLength: 1, pattern: "^[^\\s:]+$" }), Type.String({ minLength: 1 })),
+					),
 				}, { additionalProperties: false }),
 			),
 		}),
@@ -156,12 +172,28 @@ function readJsonFile(
 	}
 }
 
+/**
+ * Endpoint header values may be literal or a whole-value `$NAME`/`${NAME}`
+ * reference, never a shell command and never a value carrying CR/LF. The same
+ * rules are enforced again at request time, where an unresolved reference
+ * disables the endpoint instead of sending the placeholder.
+ */
+function validEndpointHeaders(headers: Record<string, string>): boolean {
+	for (const [name, value] of Object.entries(headers)) {
+		if (!ENDPOINT_HEADER_NAME.test(name)) return false;
+		if (/[\r\n]/.test(value) || value.startsWith("!")) return false;
+		if (value.includes("$") && !WHOLE_ENV_REFERENCE.test(value)) return false;
+	}
+	return true;
+}
+
 function validConfig(value: unknown): boolean {
 	if (!Value.Check(FileSchema, value)) return false;
 	const jev = (value as Partial<BashGuardConfig>).jev;
 	if (jev?.model !== undefined && jev.endpoint !== undefined) return false;
 	if (jev?.endpoint !== undefined) {
 		if (/\s/.test(jev.endpoint.apiKey) || jev.endpoint.models?.some((id) => /\s/.test(id))) return false;
+		if (jev.endpoint.headers !== undefined && !validEndpointHeaders(jev.endpoint.headers)) return false;
 		try {
 			const baseUrl = jev.endpoint.baseUrl;
 			const url = new URL(baseUrl);

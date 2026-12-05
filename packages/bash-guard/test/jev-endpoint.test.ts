@@ -164,6 +164,54 @@ describe("explicit Jev System One endpoint", () => {
 		expect(jev.model).toBe("openrouter/~typesafe/jev-latest");
 	});
 
+	it("sends configured endpoint headers on every attempt and keeps opt-in flags out of redaction", async () => {
+		const { baseUrl, calls } = await startEndpoint((call) => call.body.model === "jev-latest"
+			? { status: 503, body: { error: { message: "this wire ID is not served" } } } : success());
+		const jev = createJev({
+			getRegistry: () => undefined, timeoutMs: 3000,
+			endpoint: { baseUrl, apiKey: "endpoint-key", headers: { "Ark-Beta-Systemone-Api": "true" } },
+		});
+		expect(await jev.guardAnswer({})).toMatchObject({ ok: true, p: 0.9, model: "endpoint/jev-1.13.0" });
+		expect(calls.map((call) => call.headers["ark-beta-systemone-api"])).toEqual(["true", "true"]);
+		expect(calls.every((call) => call.headers.authorization === "Bearer endpoint-key")).toBe(true);
+	});
+
+	it("resolves a whole-value environment reference in a header value", async () => {
+		const { baseUrl, calls } = await startEndpoint(() => success());
+		vi.stubEnv("BG_TEST_JEV_HEADER", "beta-flag-value");
+		const jev = createJev({
+			getRegistry: () => undefined, timeoutMs: 3000,
+			endpoint: { baseUrl, apiKey: "endpoint-key", headers: { "x-beta": "$BG_TEST_JEV_HEADER" } },
+		});
+		expect(await jev.guardAnswer({})).toMatchObject({ ok: true });
+		expect(calls[0].headers["x-beta"]).toBe("beta-flag-value");
+	});
+
+	it("sends a header value containing spaces verbatim", async () => {
+		const { baseUrl, calls } = await startEndpoint(() => success());
+		const jev = createJev({
+			getRegistry: () => undefined, timeoutMs: 3000,
+			endpoint: { baseUrl, apiKey: "endpoint-key", headers: { "accept-language": "zh-CN, en;q=0.9" } },
+		});
+		expect(await jev.guardAnswer({})).toMatchObject({ ok: true });
+		expect(calls[0].headers["accept-language"]).toBe("zh-CN, en;q=0.9");
+	});
+
+	it.each([["$UNRESOLVED_HEADER"], ["!cat /etc/passwd"], ["line\nbreak"]])(
+		"drops the endpoint instead of sending an unusable header value (%s)",
+		async (value) => {
+			const { baseUrl, calls } = await startEndpoint(() => success());
+			vi.stubEnv("BG_TEST_JEV_KEY", undefined);
+			const jev = createJev({
+				getRegistry: () => undefined, timeoutMs: 3000,
+				endpoint: { baseUrl, apiKey: "endpoint-key", headers: { "x-beta": value } },
+			});
+			expect(await jev.ensureAvailable()).toBe(false);
+			expect(await jev.guardAnswer({})).toMatchObject({ ok: false, reason: "error" });
+			expect(calls).toEqual([]);
+		},
+	);
+
 	it.each(["$BG_TEST_JEV_KEY", "${BG_TEST_JEV_KEY}"])("resolves whole-value environment reference %s on demand", async (apiKey) => {
 		const { baseUrl, calls } = await startEndpoint(() => success());
 		vi.stubEnv("BG_TEST_JEV_KEY", undefined);
