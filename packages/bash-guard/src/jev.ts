@@ -165,6 +165,20 @@ async function untilAbort<T>(pending: Promise<T>, signal: AbortSignal, failure: 
 	}
 }
 
+/** Whole-value "$NAME"/"${NAME}" reference or a literal; never a shell command or an unresolved placeholder. */
+function endpointValue(raw: string): string | undefined {
+	const reference = /^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})$/.exec(raw);
+	if (reference) {
+		const value = process.env[(reference[1] ?? reference[2])!];
+		return value?.trim() && !value.includes("$") ? value : undefined;
+	}
+	if (raw.includes("$") || raw.startsWith("!") || /[\r\n]/.test(raw)) return undefined;
+	return raw;
+}
+
+/** Header values worth redacting from errors: auth-like names only, never an opt-in flag. */
+const SENSITIVE_HEADER = /auth|key|token|secret/i;
+
 export function createJev(deps: JevDeps): Jev {
 	let resolved: Candidate | undefined;
 	let endpointProvider: Provider | undefined;
@@ -199,12 +213,20 @@ export function createJev(deps: JevDeps): Jev {
 	function endpointCandidates(): Candidate[] {
 		const endpoint = deps.endpoint;
 		if (!endpoint || /\s/.test(endpoint.apiKey)) return [];
-		const reference = /^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})$/.exec(endpoint.apiKey);
+		const apiKey = endpointValue(endpoint.apiKey);
 		// Only whole-value references are supported; never send an unresolved placeholder.
-		if (!reference && (endpoint.apiKey.includes("$") || endpoint.apiKey.startsWith("!"))) return [];
-		const apiKey = reference ? process.env[(reference[1] ?? reference[2])!] : endpoint.apiKey;
-		if (!apiKey?.trim() || apiKey.includes("$")) return [];
+		if (!apiKey) return [];
 		secrets.add(apiKey);
+		// A gateway may gate the endpoint behind its own header (a beta opt-in, a routing
+		// hint). An unresolvable value disables the endpoint rather than sending it as-is.
+		const headers: Record<string, string> = {};
+		for (const [name, raw] of Object.entries(endpoint.headers ?? {})) {
+			const value = endpointValue(raw);
+			if (value === undefined) return [];
+			headers[name] = value;
+			if (SENSITIVE_HEADER.test(name)) secrets.add(value);
+		}
+		const modelHeaders = Object.keys(headers).length > 0 ? headers : undefined;
 		return [...new Set(endpoint.models ?? JEV_ENDPOINT_MODELS)].map((id) => {
 			const model: ClassifierModel<"typesafe-system-one"> = {
 				type: "classifier",
@@ -216,6 +238,7 @@ export function createJev(deps: JevDeps): Jev {
 				input: ["text"],
 				contextWindow: 128_000,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				...(modelHeaders ? { headers: modelHeaders } : {}),
 			};
 			return { source: "endpoint", model, label: labelOf(model), apiKey };
 		});

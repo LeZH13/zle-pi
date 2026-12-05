@@ -179,6 +179,23 @@ To route directly to a System One-compatible endpoint (e.g. RelayRouter) instead
 
 Posts to `<baseUrl>/systemone` (a generic OpenAI chat endpoint will not work). `apiKey` accepts `$NAME`, `${NAME}`, or a literal key; endpoint candidates run first before falling back to available Pi registry candidates.
 
+`endpoint.headers` adds request headers for services that gate the endpoint behind one, such as a beta opt-in:
+
+```json
+{
+  "jev": {
+    "endpoint": {
+      "baseUrl": "https://ark.cn-beijing.volces.com/api/v1",
+      "apiKey": "$ARK_API_KEY",
+      "models": ["doubao-seed-2-1-lite-260915"],
+      "headers": { "ark-beta-systemone-api": "true" }
+    }
+  }
+}
+```
+
+Header values follow the `apiKey` rules — literal, `$NAME`, or `${NAME}` — and a value that cannot be resolved disables the endpoint instead of being sent as a placeholder. Names are case-insensitive; values with spaces are sent verbatim.
+
 <details>
 <summary>Footer status reference</summary>
 
